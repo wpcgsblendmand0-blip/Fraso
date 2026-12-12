@@ -1,0 +1,53 @@
+name: Build Fraso Unsigned IPA
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show available Xcode & SDKs
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
+      - name: Build Fraso.app (Unsigned Release)
+        run: |
+          xcodebuild \
+            -project Fraso.xcodeproj \
+            -scheme Fraso \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package Fraso.ipa
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/Fraso.app Payload/
+          zip -qr Fraso.ipa Payload
+          ls -lh Fraso.ipa
+
+      - name: Upload Fraso.ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Fraso-iOS-IPA
+          path: Fraso.ipa
+          retention-days: 30

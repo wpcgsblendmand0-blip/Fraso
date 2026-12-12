@@ -1,0 +1,37 @@
+name: Fraso
+options:
+  bundleIdPrefix: com.fraso
+  deploymentTarget:
+    iOS: "26.0"
+
+targets:
+  Fraso:
+    type: application
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: StreamCameraApp.swift
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Fraso
+        CFBundleShortVersionString: "1.0.0"
+        CFBundleVersion: "1"
+        NSCameraUsageDescription: "Fraso needs camera access to capture and stream live 4K HEVC video to your studio receiver."
+        NSMicrophoneUsageDescription: "Fraso needs microphone access to capture uncompressed 48kHz audio for your live stream."
+        NSLocalNetworkUsageDescription: "Fraso uses the local network and Tailscale to stream low-latency video to your PC receiver and run the fallback web stream."
+        UIApplicationSupportsIndirectInputEvents: true
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.fraso.streamcamera
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+        CODE_SIGN_IDENTITY: ""
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGNING_ALLOWED: NO
+        DEVELOPMENT_TEAM: ""
