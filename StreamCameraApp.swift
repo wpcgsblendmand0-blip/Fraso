@@ -5,24 +5,6 @@
 //  Production-ready, zero-storage optical wireless camera node for iOS 26.0+
 //  Swift 6 strict concurrency compliant | Pure Apple SDKs (Zero external dependencies)
 //
-//  ============================================================================
-//  REQUIRED Info.plist KEYS (Do NOT set UIDesignRequiresCompatibility!)
-//  ============================================================================
-//  <key>NSCameraUsageDescription</key>
-//  <string>Fraso needs camera access to capture and stream live 4K HEVC video to your studio receiver.</string>
-//  <key>NSMicrophoneUsageDescription</key>
-//  <string>Fraso needs microphone access to capture uncompressed 48kHz audio for your live stream.</string>
-//  <key>NSLocalNetworkUsageDescription</key>
-//  <string>Fraso uses the local network and Tailscale to stream low-latency video to your PC receiver and run the fallback web stream.</string>
-//  <key>UIApplicationSupportsIndirectInputEvents</key>
-//  <true/>
-//  <key>UISupportedInterfaceOrientations</key>
-//  <array>
-//      <string>UIInterfaceOrientationLandscapeRight</string>
-//      <string>UIInterfaceOrientationLandscapeLeft</string>
-//      <string>UIInterfaceOrientationPortrait</string>
-//  </array>
-//  ============================================================================
 
 import AudioToolbox
 import AVFoundation
@@ -49,8 +31,9 @@ struct FrasoApp: App {
             FrasoRootView(engine: engine)
                 .preferredColorScheme(.dark)
                 .statusBarHidden(true)
-                .onAppear {
+                .task {
                     UIApplication.shared.isIdleTimerDisabled = true
+                    await engine.bootPipeline()
                 }
                 .onDisappear {
                     UIApplication.shared.isIdleTimerDisabled = false
@@ -74,13 +57,6 @@ enum StreamResolution: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    var preset: AVCaptureSession.Preset {
-        switch self {
-        case .uhd4K: .hd4K3840x2160
-        case .fhd1080p: .hd1920x1080
-        }
-    }
-
     var subtitle: String {
         switch self {
         case .uhd4K: "3840×2160"
@@ -95,7 +71,6 @@ enum StreamResolution: String, CaseIterable, Identifiable, Sendable {
         case (.fhd1080p, .fps60): 12_000_000
         case (.fhd1080p, .fps30): 8_000_000
         }
-        // Adapt bitrate only if thermalState reaches .critical
         if thermalState == .critical {
             return Int(Double(base) * 0.6)
         }
@@ -112,15 +87,15 @@ enum StreamFrameRate: Int, CaseIterable, Identifiable, Sendable {
 }
 
 enum TelemetryConnectionState: Equatable, Sendable {
-    case disconnected   // RED (#FF3B30): Idle / Disconnected / No network path
-    case handshaking    // YELLOW (#FFCC00): Path reachable, handshake active, awaiting PC studio ACK
-    case streaming      // GREEN (#34C759): Live frame & audio delivery confirmed
+    case disconnected   // RED (#FF3B30)
+    case handshaking    // YELLOW (#FFCC00)
+    case streaming      // GREEN (#34C759)
 
     var color: Color {
         switch self {
-        case .disconnected: Color(red: 1.0, green: 0.231, blue: 0.188) // #FF3B30
-        case .handshaking: Color(red: 1.0, green: 0.800, blue: 0.0)    // #FFCC00
-        case .streaming: Color(red: 0.204, green: 0.780, blue: 0.349)  // #34C759
+        case .disconnected: Color(red: 1.0, green: 0.231, blue: 0.188)
+        case .handshaking: Color(red: 1.0, green: 0.800, blue: 0.0)
+        case .streaming: Color(red: 0.204, green: 0.780, blue: 0.349)
         }
     }
 
@@ -134,10 +109,7 @@ enum TelemetryConnectionState: Equatable, Sendable {
 }
 
 enum TransportScheme: String, Sendable {
-    case udp
-    case tcp
-    case srt
-    case rtmp
+    case udp, tcp, srt, rtmp
 
     var usesTCP: Bool {
         switch self {
@@ -171,12 +143,10 @@ struct ParsedEndpoint: Sendable, Equatable {
             }
         }
 
-        // Strip any trailing path
         if let slashIdx = remainder.firstIndex(of: "/") {
             remainder = String(remainder[..<slashIdx])
         }
 
-        // Split host:port (supporting IPv6 bracketed or standard host:port)
         var host = remainder
         var port: UInt16 = 9000
 
@@ -211,7 +181,6 @@ struct DiagnosticReport: Sendable {
 
 struct TrackedFace: Identifiable, Sendable {
     let id: Int
-    /// Normalized rect in preview view coordinates (0...1, origin top-left)
     let normalizedRect: CGRect
     let rollAngle: CGFloat?
     let yawAngle: CGFloat?
@@ -219,15 +188,6 @@ struct TrackedFace: Identifiable, Sendable {
 
 // MARK: - Fraso Binary Wire Protocol
 
-/// Lightweight deterministic framing header for zero-copy HEVC + AAC-LC delivery over UDP/TCP.
-/// Header (24 bytes, big-endian):
-/// [0..3]   Magic: "FRSO" (0x46 0x52 0x53 0x4F)
-/// [4]      PacketType: 0x01 = Video HEVC Annex-B, 0x02 = Audio AAC-LC ADTS, 0x03 = Handshake/Ping, 0x04 = Studio ACK
-/// [5]      Flags: bit 0 = Keyframe (IDR)
-/// [6..7]   Reserved (0)
-/// [8..11]  SequenceNumber (UInt32)
-/// [12..19] PresentationTimestampUs (UInt64)
-/// [20..23] PayloadLength (UInt32)
 enum FrasoWirePacket {
     static let magic: UInt32 = 0x4652534F // "FRSO"
     static let headerSize = 24
@@ -327,7 +287,6 @@ final class MetalPreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
         float y = yTex.sample(s, in.texCoord).r;
         float2 cbcr = cbcrTex.sample(s, in.texCoord).rg - float2(0.5, 0.5);
 
-        // BT.709 Video Range -> RGB
         float yScaled = (y - 0.062745) * 1.164384;
         float r = yScaled + 1.792741 * cbcr.y;
         float g = yScaled - 0.213249 * cbcr.x - 0.532909 * cbcr.y;
@@ -337,11 +296,20 @@ final class MetalPreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
     }
     """
 
+    @MainActor
     init?(mtkView: MTKView) {
         guard let device = MTLCreateSystemDefaultDevice(),
               let queue = device.makeCommandQueue() else {
             return nil
         }
+
+        // Configure MTKView pixel format BEFORE building the RenderPipelineState
+        mtkView.device = device
+        mtkView.framebufferOnly = true
+        mtkView.isPaused = true
+        mtkView.enableSetNeedsDisplay = true
+        mtkView.colorPixelFormat = .bgra8Unorm
+        mtkView.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
 
         var cache: CVMetalTextureCache?
         guard CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache) == kCVReturnSuccess,
@@ -359,7 +327,7 @@ final class MetalPreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
             let desc = MTLRenderPipelineDescriptor()
             desc.vertexFunction = vertexFn
             desc.fragmentFunction = fragmentFn
-            desc.colorAttachments[0].pixelFormat = mtkView.colorPixelFormat
+            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
             let pipeline = try device.makeRenderPipelineState(descriptor: desc)
 
             self.device = device
@@ -372,12 +340,6 @@ final class MetalPreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
         }
 
         super.init()
-        mtkView.device = device
-        mtkView.framebufferOnly = true
-        mtkView.isPaused = true
-        mtkView.enableSetNeedsDisplay = true
-        mtkView.colorPixelFormat = .bgra8Unorm
-        mtkView.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         mtkView.delegate = self
     }
 
@@ -437,7 +399,6 @@ final class MetalPreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
             return
         }
 
-        // Aspect-fill scaling to match edge-to-edge full screen without distortion
         let drawableSize = view.drawableSize
         let viewAspect = Float(drawableSize.width / max(drawableSize.height, 1))
         let texAspect = Float(width) / Float(height)
@@ -465,7 +426,7 @@ struct MetalCameraPreviewView: UIViewRepresentable {
     let onRendererReady: (MetalPreviewRenderer) -> Void
 
     func makeUIView(context: Context) -> MTKView {
-        let view = MTKView(frame: .zero, device: MTLCreateSystemDefaultDevice())
+        let view = MTKView(frame: .zero)
         view.contentMode = .scaleAspectFill
         view.backgroundColor = .black
         if let renderer = MetalPreviewRenderer(mtkView: view) {
@@ -627,7 +588,6 @@ final class HEVCEncoder: @unchecked Sendable {
         var annexBData = Data()
         let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
 
-        // Prepend VPS, SPS, PPS on keyframes for instant decoder recovery
         if isKeyframe, let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer) {
             var parameterSetCount = 0
             CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
@@ -648,7 +608,6 @@ final class HEVCEncoder: @unchecked Sendable {
             }
         }
 
-        // Convert HVCC length-prefixed NALUs to Annex-B byte stream
         var totalLength = 0
         var dataPointer: UnsafeMutablePointer<Int8>?
         guard CMBlockBufferGetDataPointer(dataBuffer, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLength, dataPointerOut: &dataPointer) == noErr,
@@ -678,7 +637,7 @@ final class HEVCEncoder: @unchecked Sendable {
     }
 }
 
-// MARK: - Hardware AudioToolbox AAC-LC Encoder (48kHz PCM -> 256kbps AAC-LC ADTS)
+// MARK: - Hardware AudioToolbox AAC-LC Encoder
 
 final class AACEncoder: @unchecked Sendable {
     private let lock = NSLock()
@@ -864,10 +823,10 @@ final class AACEncoder: @unchecked Sendable {
         case 16_000: 8
         default: 3
         }
-        let profile = 2 // AAC-LC
+        let profile = 2
         var bytes = [UInt8](repeating: 0, count: 7)
         bytes[0] = 0xFF
-        bytes[1] = 0xF1 // MPEG-4, Layer 0, no CRC
+        bytes[1] = 0xF1
         bytes[2] = UInt8(((profile - 1) << 6) + (freqIdx << 2) + (channels >> 2))
         bytes[3] = UInt8(((channels & 3) << 6) + (packetLen >> 11))
         bytes[4] = UInt8((packetLen & 0x7FF) >> 3)
@@ -877,7 +836,7 @@ final class AACEncoder: @unchecked Sendable {
     }
 }
 
-// MARK: - Resilient Network Transport (NWConnection + NWPathMonitor + Backoff + Pacing)
+// MARK: - Resilient Network Transport
 
 final class StreamTransportClient: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.fraso.network.transport", qos: .userInteractive)
@@ -970,7 +929,6 @@ final class StreamTransportClient: @unchecked Sendable {
     ) {
         let snapshot = stateLock.withLock { state -> (NWConnection?, Bool, UInt32)? in
             guard state.isActive, let conn = state.connection else { return nil }
-            // Adaptive send-buffer pacing: drop non-IDR frames if network is congested (> 12 in-flight)
             if state.inFlightSends >= 12 && !isKeyframe && type == .videoHEVC {
                 return (nil, true, 0)
             }
@@ -1052,7 +1010,6 @@ final class StreamTransportClient: @unchecked Sendable {
                 }
             }
 
-            // 2.5s diagnostic timeout
             self.queue.asyncAfter(deadline: .now() + 2.5) {
                 finish(DiagnosticReport(
                     timestamp: Date(),
@@ -1217,7 +1174,6 @@ final class StreamTransportClient: @unchecked Sendable {
             guard snapshot.0, let conn = snapshot.1 else { return }
             self.sendHandshake(on: conn)
 
-            // If we haven't received a studio ACK in > 4 seconds, transition to YELLOW handshaking
             if let lastAck = snapshot.2, Date().timeIntervalSince(lastAck) < 4.0 {
                 self.onTelemetryStateChanged(.streaming)
             } else if conn.state == .ready {
@@ -1256,7 +1212,7 @@ final class StreamTransportClient: @unchecked Sendable {
     }
 }
 
-// MARK: - Fallback Local HTTP / MJPEG Web Stream Server (NWListener)
+// MARK: - Fallback Local HTTP / MJPEG Web Stream Server
 
 final class FallbackWebStreamServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.fraso.fallback.http", qos: .utility)
@@ -1314,12 +1270,10 @@ final class FallbackWebStreamServer: @unchecked Sendable {
         }
     }
 
-    /// Only compresses a JPEG frame if fallback mode is active AND at least one browser client is connected.
     func submitPreviewBufferIfNeeded(_ pixelBuffer: CVPixelBuffer) {
         let shouldProcess = lock.withLock { state -> Bool in
             guard state.isEnabled, !state.streamClients.isEmpty else { return false }
             let now = CACurrentMediaTime()
-            // Cap fallback browser stream at 24fps to preserve zero-heat budget
             guard now - state.lastFrameTime >= (1.0 / 24.0) else { return false }
             state.lastFrameTime = now
             return true
@@ -1406,12 +1360,11 @@ final class FallbackWebStreamServer: @unchecked Sendable {
     }
 }
 
-// MARK: - Main Stream Engine (AVFoundation + Smart Focus Lock + Face Tracking + Pipeline)
+// MARK: - Main Stream Engine
 
 @Observable
 @MainActor
 final class FrasoStreamEngine: NSObject {
-    // UI State
     var selectedResolution: StreamResolution = .uhd4K
     var selectedFrameRate: StreamFrameRate = .fps60
     var destinationURLString: String = "udp://100.64.0.1:9000"
@@ -1429,7 +1382,6 @@ final class FrasoStreamEngine: NSObject {
     var isRunningDiagnostics: Bool = false
     var cameraPermissionDenied: Bool = false
 
-    // Internal Pipeline
     @ObservationIgnored private let captureSession = AVCaptureSession()
     @ObservationIgnored private let sessionQueue = DispatchQueue(label: "com.fraso.capture.session", qos: .userInteractive)
     @ObservationIgnored private let videoDataQueue = DispatchQueue(label: "com.fraso.capture.video", qos: .userInteractive)
@@ -1450,6 +1402,7 @@ final class FrasoStreamEngine: NSObject {
     @ObservationIgnored let fallbackServer = FallbackWebStreamServer()
 
     @ObservationIgnored private var streamTimer: Timer?
+    @ObservationIgnored private var hasBooted = false
     @ObservationIgnored nonisolated private let fpsCounterLock = OSAllocatedUnfairLock(initialState: (frames: 0, lastTime: CACurrentMediaTime()))
     @ObservationIgnored nonisolated private let streamingFlagLock = OSAllocatedUnfairLock(initialState: false)
     @ObservationIgnored nonisolated(unsafe) private var thermalObserver: NSObjectProtocol?
@@ -1462,7 +1415,6 @@ final class FrasoStreamEngine: NSObject {
         setupPipelineCallbacks()
         observeThermalState()
         observeOrientationChanges()
-        requestPermissionsAndStartCapture()
     }
 
     deinit {
@@ -1472,6 +1424,37 @@ final class FrasoStreamEngine: NSObject {
         if let orientationObserver {
             NotificationCenter.default.removeObserver(orientationObserver)
         }
+    }
+
+    func bootPipeline() async {
+        guard !hasBooted else { return }
+        hasBooted = true
+
+        let camStatus = AVCaptureDevice.authorizationStatus(for: .video)
+        let camGranted: Bool
+        if camStatus == .notDetermined {
+            camGranted = await AVCaptureDevice.requestAccess(for: .video)
+        } else {
+            camGranted = (camStatus == .authorized)
+        }
+
+        let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        let micGranted: Bool
+        if micStatus == .notDetermined {
+            micGranted = await AVCaptureDevice.requestAccess(for: .audio)
+        } else {
+            micGranted = (micStatus == .authorized)
+        }
+
+        guard camGranted else {
+            cameraPermissionDenied = true
+            return
+        }
+
+        if micGranted {
+            configureAudioSession()
+        }
+        configureCaptureSession(includeAudio: micGranted)
     }
 
     func attachMetalRenderer(_ renderer: MetalPreviewRenderer) {
@@ -1651,21 +1634,6 @@ final class FrasoStreamEngine: NSObject {
         }
     }
 
-    private func requestPermissionsAndStartCapture() {
-        Task {
-            let camGranted = await AVCaptureDevice.requestAccess(for: .video)
-            let micGranted = await AVCaptureDevice.requestAccess(for: .audio)
-            guard camGranted else {
-                await MainActor.run { self.cameraPermissionDenied = true }
-                return
-            }
-            if micGranted {
-                configureAudioSession()
-            }
-            configureCaptureSession()
-        }
-    }
-
     private func observeOrientationChanges() {
         UIDevice.current.beginGeneratingDeviceOrientationNotifications()
         orientationObserver = NotificationCenter.default.addObserver(
@@ -1708,26 +1676,27 @@ final class FrasoStreamEngine: NSObject {
     private func configureAudioSession() {
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetoothA2DP])
+            try session.setCategory(.playAndRecord, mode: .videoRecording, options: [.defaultToSpeaker, .allowBluetoothHFP])
             try session.setPreferredSampleRate(48_000)
             try session.setPreferredIOBufferDuration(0.01)
             try session.setActive(true)
         } catch {
-            // Non-fatal: continue video pipeline even if audio session fails
+            // Non-fatal fallback
         }
     }
 
-    private func configureCaptureSession() {
+    private func configureCaptureSession(includeAudio: Bool) {
         let resolution = selectedResolution
         let fps = selectedFrameRate
 
         sessionQueue.async { [weak self] in
             guard let self else { return }
             self.captureSession.beginConfiguration()
+            self.captureSession.usesApplicationAudioSession = true
             self.captureSession.automaticallyConfiguresApplicationAudioSession = false
             self.captureSession.sessionPreset = .inputPriority
 
-            // Video input (Back wide-angle optical camera)
+            // 1. Video input
             if let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
                let input = try? AVCaptureDeviceInput(device: device),
                self.captureSession.canAddInput(input) {
@@ -1736,15 +1705,16 @@ final class FrasoStreamEngine: NSObject {
                 self.videoInput = input
             }
 
-            // Audio input (48kHz uncompressed PCM)
-            if let mic = AVCaptureDevice.default(for: .audio),
+            // 2. Audio input (only if mic permission granted)
+            if includeAudio,
+               let mic = AVCaptureDevice.default(for: .audio),
                let micInput = try? AVCaptureDeviceInput(device: mic),
                self.captureSession.canAddInput(micInput) {
                 self.captureSession.addInput(micInput)
                 self.audioInput = micInput
             }
 
-            // Video output (8-bit 420YpCbCr8BiPlanarVideoRange for zero-copy Metal + VideoToolbox)
+            // 3. Video output
             self.videoOutput.videoSettings = [
                 kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
             ]
@@ -1754,32 +1724,38 @@ final class FrasoStreamEngine: NSObject {
                 self.captureSession.addOutput(self.videoOutput)
             }
 
-            // Audio output
-            self.audioOutput.setSampleBufferDelegate(self, queue: self.audioDataQueue)
-            if self.captureSession.canAddOutput(self.audioOutput) {
-                self.captureSession.addOutput(self.audioOutput)
+            // 4. Audio output
+            if includeAudio {
+                self.audioOutput.setSampleBufferDelegate(self, queue: self.audioDataQueue)
+                if self.captureSession.canAddOutput(self.audioOutput) {
+                    self.captureSession.addOutput(self.audioOutput)
+                }
             }
 
-            // Unlimited multi-face metadata output on dedicated serial queue
+            // 5. Apply device format BEFORE attaching metadataOutput so format & metadata never conflict
+            if let device = self.videoDevice {
+                self.applyDeviceFormat(device: device, resolution: resolution, fps: fps)
+            }
+
+            // 6. Attach face metadata output only if supported by the active format
             if self.captureSession.canAddOutput(self.metadataOutput) {
                 self.captureSession.addOutput(self.metadataOutput)
                 self.metadataOutput.setMetadataObjectsDelegate(self, queue: self.metadataQueue)
                 if self.metadataOutput.availableMetadataObjectTypes.contains(.face) {
                     self.metadataOutput.metadataObjectTypes = [.face]
+                } else {
+                    self.captureSession.removeOutput(self.metadataOutput)
                 }
             }
 
-            // Disable on-device video stabilization so Windows PC handles stabilization cleanly
-            if let connection = self.videoOutput.connection(with: .video) {
-                if connection.isVideoStabilizationSupported {
-                    connection.preferredVideoStabilizationMode = .off
-                }
+            if let connection = self.videoOutput.connection(with: .video),
+               connection.isVideoStabilizationSupported {
+                connection.preferredVideoStabilizationMode = .off
             }
 
             self.captureSession.commitConfiguration()
 
             if let device = self.videoDevice {
-                self.applyDeviceFormat(device: device, resolution: resolution, fps: fps)
                 self.acquireAndLockFocus(on: device)
                 Task { @MainActor [weak self] in
                     guard let self else { return }
@@ -1817,7 +1793,6 @@ final class FrasoStreamEngine: NSObject {
         let targetHeight = resolution.dimensions.height
         let targetFPS = Float64(fps.rawValue)
 
-        // Filter strictly to 8-bit 420v / 420f formats compatible with CVMetalTextureCache r8Unorm + rg8Unorm
         let eightBitFormats = device.formats.filter { format in
             let subType = CMFormatDescriptionGetMediaSubType(format.formatDescription)
             return subType == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
@@ -1843,7 +1818,6 @@ final class FrasoStreamEngine: NSObject {
                 device.activeFormat = chosen
             }
 
-            // Only apply frame duration if supported by the activeFormat's frame rate ranges (prevents NSInvalidArgumentException)
             let supportedRanges = device.activeFormat.videoSupportedFrameRateRanges
             if let matchingRange = supportedRanges.first(where: { $0.minFrameRate <= targetFPS && $0.maxFrameRate >= targetFPS }) {
                 let clampedFPS = min(max(targetFPS, matchingRange.minFrameRate), matchingRange.maxFrameRate)
@@ -1856,7 +1830,6 @@ final class FrasoStreamEngine: NSObject {
                 device.activeVideoMaxFrameDuration = frameDuration
             }
 
-            // Smooth automatic exposure & white balance (anti-flicker)
             if device.isExposureModeSupported(.continuousAutoExposure) {
                 device.exposureMode = .continuousAutoExposure
             }
@@ -1869,7 +1842,6 @@ final class FrasoStreamEngine: NSObject {
         }
     }
 
-    /// Smart Focus Lock: acquires initial subject focus, then locks lens focus to prevent focus hunting/breathing.
     private func acquireAndLockFocus(on device: AVCaptureDevice) {
         do {
             try device.lockForConfiguration()
@@ -1882,7 +1854,6 @@ final class FrasoStreamEngine: NSObject {
             device.unlockForConfiguration()
             Task { @MainActor [weak self] in self?.isFocusLocked = false }
 
-            // Allow 650ms for initial optical acquisition, then lock focus permanently
             sessionQueue.asyncAfter(deadline: .now() + 0.65) { [weak self] in
                 guard let self else { return }
                 do {
@@ -1912,13 +1883,9 @@ extension FrasoStreamEngine: AVCaptureVideoDataOutputSampleBufferDelegate,
         if output === videoOutput {
             guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
-            // 1. Zero-copy Metal preview
             metalRenderer?.enqueueFrame(pixelBuffer)
-
-            // 2. Optional fallback web browser stream (no-op unless enabled & client connected)
             fallbackServer.submitPreviewBufferIfNeeded(pixelBuffer)
 
-            // 3. Hardware VideoToolbox HEVC encode if streaming
             let active = streamingFlagLock.withLock { $0 }
             if active {
                 let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
@@ -1926,7 +1893,6 @@ extension FrasoStreamEngine: AVCaptureVideoDataOutputSampleBufferDelegate,
                 hevcEncoder?.encode(pixelBuffer: pixelBuffer, pts: pts, duration: dur)
             }
 
-            // 4. Lightweight FPS telemetry
             let measuredFPS: Double? = fpsCounterLock.withLock { state in
                 state.frames += 1
                 let now = CACurrentMediaTime()
@@ -1964,15 +1930,14 @@ extension FrasoStreamEngine: AVCaptureVideoDataOutputSampleBufferDelegate,
         for obj in metadataObjects {
             guard let face = obj as? AVMetadataFaceObject else { continue }
             let raw = face.bounds
-            // Map sensor-space normalized coordinates (origin top-left landscapeRight) to current UI orientation
             let mapped: CGRect = switch Int(angle.rounded()) {
-            case 0: // LandscapeRight
+            case 0:
                 raw
-            case 180: // LandscapeLeft
+            case 180:
                 CGRect(x: 1.0 - raw.origin.x - raw.width, y: 1.0 - raw.origin.y - raw.height, width: raw.width, height: raw.height)
-            case 270: // PortraitUpsideDown
+            case 270:
                 CGRect(x: raw.origin.y, y: 1.0 - raw.origin.x - raw.width, width: raw.height, height: raw.width)
-            default: // 90 Portrait
+            default:
                 CGRect(x: 1.0 - raw.origin.y - raw.height, y: raw.origin.x, width: raw.height, height: raw.width)
             }
             faces.append(TrackedFace(
@@ -2004,18 +1969,15 @@ struct FrasoRootView: View {
             ZStack {
                 Color.black.ignoresSafeArea()
 
-                // Edge-to-Edge Zero-Copy Metal Camera Preview
                 MetalCameraPreviewView { renderer in
                     engine.attachMetalRenderer(renderer)
                 }
                 .ignoresSafeArea()
 
-                // Preview-only Unlimited Multi-Face Tracking HUD
                 FaceTrackingOverlayView(faces: engine.trackedFaces)
                     .ignoresSafeArea()
                     .allowsHitTesting(false)
 
-                // Minimalist Floating Liquid Glass Controls (Adaptive Portrait / Landscape, Zero Overlap)
                 VStack(spacing: 0) {
                     topTelemetryBar(isLandscape: isLandscape)
                     Spacer(minLength: 8)
@@ -2024,7 +1986,6 @@ struct FrasoRootView: View {
                 .padding(.horizontal, isLandscape ? 20 : 14)
                 .padding(.vertical, isLandscape ? 10 : 12)
 
-                // Optional OLED Stealth Power-Save Overlay
                 if engine.isStealthMode {
                     StealthPowerSaveOverlay(
                         telemetryState: engine.telemetryState,
@@ -2056,8 +2017,6 @@ struct FrasoRootView: View {
             FallbackWebBridgeSheet(port: engine.fallbackServer.port)
         }
     }
-
-    // MARK: Top-Corner 3-State Telemetry Pill & Utility Pills
 
     @ViewBuilder
     private func topTelemetryBar(isLandscape: Bool) -> some View {
@@ -2169,8 +2128,6 @@ struct FrasoRootView: View {
             }
         }
     }
-
-    // MARK: Bottom Morphing GlassEffectContainer Controls
 
     @ViewBuilder
     private func bottomControlBar(isLandscape: Bool) -> some View {
