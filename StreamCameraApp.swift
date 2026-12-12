@@ -1448,7 +1448,7 @@ final class FrasoStreamEngine: NSObject {
     @ObservationIgnored private var streamTimer: Timer?
     @ObservationIgnored nonisolated private let fpsCounterLock = OSAllocatedUnfairLock(initialState: (frames: 0, lastTime: CACurrentMediaTime()))
     @ObservationIgnored nonisolated private let streamingFlagLock = OSAllocatedUnfairLock(initialState: false)
-    @ObservationIgnored private var thermalObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var thermalObserver: NSObjectProtocol?
 
     override init() {
         super.init()
