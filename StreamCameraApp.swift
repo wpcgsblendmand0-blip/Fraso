@@ -282,7 +282,8 @@ final class MetalPreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
     private let commandQueue: MTLCommandQueue
     private let pipelineState: MTLRenderPipelineState
     private let textureCache: CVMetalTextureCache
-    private let bufferLock = OSAllocatedUnfairLock<CVPixelBuffer?>(initialState: nil)
+    private let bufferLock = NSLock()
+    private var latestPixelBuffer: CVPixelBuffer?
     private weak var mtkView: MTKView?
 
     private static let metalShaderSource = """
@@ -381,7 +382,9 @@ final class MetalPreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
     }
 
     func enqueueFrame(_ pixelBuffer: CVPixelBuffer) {
-        bufferLock.withLock { $0 = pixelBuffer }
+        bufferLock.lock()
+        latestPixelBuffer = pixelBuffer
+        bufferLock.unlock()
         DispatchQueue.main.async { [weak self] in
             self?.mtkView?.setNeedsDisplay()
         }
@@ -390,7 +393,11 @@ final class MetalPreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     func draw(in view: MTKView) {
-        guard let pixelBuffer = bufferLock.withLock({ $0 }),
+        bufferLock.lock()
+        let pixelBuffer = latestPixelBuffer
+        bufferLock.unlock()
+
+        guard let pixelBuffer,
               let drawable = view.currentDrawable,
               let renderPass = view.currentRenderPassDescriptor,
               let commandBuffer = commandQueue.makeCommandBuffer(),
@@ -478,7 +485,7 @@ struct MetalCameraPreviewView: UIViewRepresentable {
 // MARK: - Hardware VideoToolbox HEVC Encoder
 
 final class HEVCEncoder: @unchecked Sendable {
-    private let lock = OSAllocatedUnfairLock()
+    private let lock = NSLock()
     private var session: VTCompressionSession?
     private var currentWidth: Int32 = 0
     private var currentHeight: Int32 = 0
@@ -495,77 +502,77 @@ final class HEVCEncoder: @unchecked Sendable {
     }
 
     func configure(width: Int32, height: Int32, fps: Int, bitrate: Int) {
-        lock.withLock {
-            if session != nil && currentWidth == width && currentHeight == height {
-                if currentBitrate != bitrate, let session {
-                    currentBitrate = bitrate
-                    VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: bitrate as CFNumber)
-                    let dataRateLimits = [bitrate * 2 / 8, 1] as CFArray
-                    VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: dataRateLimits)
-                }
-                return
+        lock.lock()
+        defer { lock.unlock() }
+        if session != nil && currentWidth == width && currentHeight == height {
+            if currentBitrate != bitrate, let session {
+                currentBitrate = bitrate
+                VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: bitrate as CFNumber)
+                let dataRateLimits = [bitrate * 2 / 8, 1] as CFArray
+                VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: dataRateLimits)
             }
-
-            if let existing = session {
-                VTCompressionSessionInvalidate(existing)
-                session = nil
-            }
-
-            var newSession: VTCompressionSession?
-            let encoderSpec: [CFString: Any] = [
-                kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true
-            ]
-            let imageBufferAttrs: [CFString: Any] = [
-                kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-                kCVPixelBufferMetalCompatibilityKey: true
-            ]
-
-            let status = VTCompressionSessionCreate(
-                allocator: kCFAllocatorDefault,
-                width: width,
-                height: height,
-                codecType: kCMVideoCodecType_HEVC,
-                encoderSpecification: encoderSpec as CFDictionary,
-                imageBufferAttributes: imageBufferAttrs as CFDictionary,
-                compressedDataAllocator: nil,
-                outputCallback: Self.compressionOutputCallback,
-                refcon: Unmanaged.passUnretained(self).toOpaque(),
-                compressionSessionOut: &newSession
-            )
-
-            guard status == noErr, let created = newSession else { return }
-
-            VTSessionSetProperty(created, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
-            VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
-            VTSessionSetProperty(created, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-            VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: fps as CFNumber)
-            VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (fps * 2) as CFNumber)
-            VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 2.0 as CFNumber)
-            VTSessionSetProperty(created, key: kVTCompressionPropertyKey_AverageBitRate, value: bitrate as CFNumber)
-            let dataRateLimits = [bitrate * 2 / 8, 1] as CFArray
-            VTSessionSetProperty(created, key: kVTCompressionPropertyKey_DataRateLimits, value: dataRateLimits)
-
-            VTCompressionSessionPrepareToEncodeFrames(created)
-
-            session = created
-            currentWidth = width
-            currentHeight = height
-            currentBitrate = bitrate
+            return
         }
+
+        if let existing = session {
+            VTCompressionSessionInvalidate(existing)
+            session = nil
+        }
+
+        var newSession: VTCompressionSession?
+        let encoderSpec: [CFString: Any] = [
+            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true
+        ]
+        let imageBufferAttrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelBufferMetalCompatibilityKey: true
+        ]
+
+        let status = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: width,
+            height: height,
+            codecType: kCMVideoCodecType_HEVC,
+            encoderSpecification: encoderSpec as CFDictionary,
+            imageBufferAttributes: imageBufferAttrs as CFDictionary,
+            compressedDataAllocator: nil,
+            outputCallback: Self.compressionOutputCallback,
+            refcon: Unmanaged.passUnretained(self).toOpaque(),
+            compressionSessionOut: &newSession
+        )
+
+        guard status == noErr, let created = newSession else { return }
+
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: fps as CFNumber)
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (fps * 2) as CFNumber)
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 2.0 as CFNumber)
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_AverageBitRate, value: bitrate as CFNumber)
+        let dataRateLimits = [bitrate * 2 / 8, 1] as CFArray
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_DataRateLimits, value: dataRateLimits)
+
+        VTCompressionSessionPrepareToEncodeFrames(created)
+
+        session = created
+        currentWidth = width
+        currentHeight = height
+        currentBitrate = bitrate
     }
 
     func requestKeyframe() {
-        lock.withLock {
-            forceNextKeyframe = true
-        }
+        lock.lock()
+        forceNextKeyframe = true
+        lock.unlock()
     }
 
     func encode(pixelBuffer: CVPixelBuffer, pts: CMTime, duration: CMTime) {
-        let (activeSession, shouldForceKeyframe) = lock.withLock { () -> (VTCompressionSession?, Bool) in
-            let force = forceNextKeyframe
-            forceNextKeyframe = false
-            return (session, force)
-        }
+        lock.lock()
+        let activeSession = session
+        let shouldForceKeyframe = forceNextKeyframe
+        forceNextKeyframe = false
+        lock.unlock()
 
         guard let activeSession else { return }
 
@@ -586,13 +593,13 @@ final class HEVCEncoder: @unchecked Sendable {
     }
 
     func invalidate() {
-        lock.withLock {
-            if let active = session {
-                VTCompressionSessionCompleteFrames(active, untilPresentationTimeStamp: .invalid)
-                VTCompressionSessionInvalidate(active)
-                session = nil
-            }
+        lock.lock()
+        if let active = session {
+            VTCompressionSessionCompleteFrames(active, untilPresentationTimeStamp: .invalid)
+            VTCompressionSessionInvalidate(active)
+            session = nil
         }
+        lock.unlock()
     }
 
     private static let compressionOutputCallback: VTCompressionOutputCallback = { refcon, _, status, infoFlags, sampleBuffer in
@@ -670,7 +677,7 @@ final class HEVCEncoder: @unchecked Sendable {
 // MARK: - Hardware AudioToolbox AAC-LC Encoder (48kHz PCM -> 256kbps AAC-LC ADTS)
 
 final class AACEncoder: @unchecked Sendable {
-    private let lock = OSAllocatedUnfairLock()
+    private let lock = NSLock()
     private var converter: AudioConverterRef?
     private var outputBufferSize: Int = 2048
     private var sampleRate: Float64 = 48_000
@@ -720,7 +727,9 @@ final class AACEncoder: @unchecked Sendable {
             return
         }
 
-        let activeConverter = lock.withLock { converter }
+        lock.lock()
+        let activeConverter = converter
+        lock.unlock()
         guard let activeConverter else { return }
 
         var inputCtx = ConverterInputContext(
@@ -772,54 +781,54 @@ final class AACEncoder: @unchecked Sendable {
     }
 
     func invalidate() {
-        lock.withLock {
-            if let active = converter {
-                AudioConverterDispose(active)
-                converter = nil
-            }
+        lock.lock()
+        if let active = converter {
+            AudioConverterDispose(active)
+            converter = nil
         }
+        lock.unlock()
     }
 
     private func ensureConverter(for inASBD: inout AudioStreamBasicDescription) {
-        lock.withLock {
-            if converter != nil && sampleRate == inASBD.mSampleRate && channels == inASBD.mChannelsPerFrame {
-                return
-            }
-            if let existing = converter {
-                AudioConverterDispose(existing)
-                converter = nil
-            }
-
-            sampleRate = inASBD.mSampleRate > 0 ? inASBD.mSampleRate : 48_000
-            channels = max(1, min(2, inASBD.mChannelsPerFrame))
-
-            var outASBD = AudioStreamBasicDescription(
-                mSampleRate: sampleRate,
-                mFormatID: kAudioFormatMPEG4AAC,
-                mFormatFlags: UInt32(MPEG4ObjectID.AAC_LC.rawValue),
-                mBytesPerPacket: 0,
-                mFramesPerPacket: 1024,
-                mBytesPerFrame: 0,
-                mChannelsPerFrame: channels,
-                mBitsPerChannel: 0,
-                mReserved: 0
-            )
-
-            var newConverter: AudioConverterRef?
-            let status = AudioConverterNew(&inASBD, &outASBD, &newConverter)
-            guard status == noErr, let created = newConverter else { return }
-
-            var targetBitrate = bitrate
-            AudioConverterSetProperty(created, kAudioConverterEncodeBitRate, UInt32(MemoryLayout<UInt32>.size), &targetBitrate)
-
-            var maxPacketSize: UInt32 = 0
-            var propSize = UInt32(MemoryLayout<UInt32>.size)
-            if AudioConverterGetProperty(created, kAudioConverterPropertyMaximumOutputPacketSize, &propSize, &maxPacketSize) == noErr,
-               maxPacketSize > 0 {
-                outputBufferSize = Int(maxPacketSize)
-            }
-            converter = created
+        lock.lock()
+        defer { lock.unlock() }
+        if converter != nil && sampleRate == inASBD.mSampleRate && channels == inASBD.mChannelsPerFrame {
+            return
         }
+        if let existing = converter {
+            AudioConverterDispose(existing)
+            converter = nil
+        }
+
+        sampleRate = inASBD.mSampleRate > 0 ? inASBD.mSampleRate : 48_000
+        channels = max(1, min(2, inASBD.mChannelsPerFrame))
+
+        var outASBD = AudioStreamBasicDescription(
+            mSampleRate: sampleRate,
+            mFormatID: kAudioFormatMPEG4AAC,
+            mFormatFlags: UInt32(MPEG4ObjectID.AAC_LC.rawValue),
+            mBytesPerPacket: 0,
+            mFramesPerPacket: 1024,
+            mBytesPerFrame: 0,
+            mChannelsPerFrame: channels,
+            mBitsPerChannel: 0,
+            mReserved: 0
+        )
+
+        var newConverter: AudioConverterRef?
+        let status = AudioConverterNew(&inASBD, &outASBD, &newConverter)
+        guard status == noErr, let created = newConverter else { return }
+
+        var targetBitrate = bitrate
+        AudioConverterSetProperty(created, kAudioConverterEncodeBitRate, UInt32(MemoryLayout<UInt32>.size), &targetBitrate)
+
+        var maxPacketSize: UInt32 = 0
+        var propSize = UInt32(MemoryLayout<UInt32>.size)
+        if AudioConverterGetProperty(created, kAudioConverterPropertyMaximumOutputPacketSize, &propSize, &maxPacketSize) == noErr,
+           maxPacketSize > 0 {
+            outputBufferSize = Int(maxPacketSize)
+        }
+        converter = created
     }
 
     private static let inputDataProc: AudioConverterComplexInputDataProc = { _, ioNumberDataPackets, ioData, _, inUserData in
@@ -966,11 +975,12 @@ final class StreamTransportClient: @unchecked Sendable {
             return (conn, false, state.sequenceNumber)
         }
 
-        guard let (conn, droppedForCongestion, seq) = snapshot else { return }
+        guard let (maybeConn, droppedForCongestion, seq) = snapshot else { return }
         if droppedForCongestion {
             onCongestionRecoveryNeeded()
             return
         }
+        guard let conn = maybeConn else { return }
 
         let packet = FrasoWirePacket.encode(
             type: type,
@@ -1425,19 +1435,19 @@ final class FrasoStreamEngine: NSObject {
     @ObservationIgnored private var videoDevice: AVCaptureDevice?
     @ObservationIgnored private var videoInput: AVCaptureDeviceInput?
     @ObservationIgnored private var audioInput: AVCaptureDeviceInput?
-    @ObservationIgnored private let videoOutput = AVCaptureVideoDataOutput()
-    @ObservationIgnored private let audioOutput = AVCaptureAudioDataOutput()
+    @ObservationIgnored nonisolated(unsafe) private let videoOutput = AVCaptureVideoDataOutput()
+    @ObservationIgnored nonisolated(unsafe) private let audioOutput = AVCaptureAudioDataOutput()
     @ObservationIgnored private let metadataOutput = AVCaptureMetadataOutput()
 
-    @ObservationIgnored private var metalRenderer: MetalPreviewRenderer?
-    @ObservationIgnored private var hevcEncoder: HEVCEncoder?
-    @ObservationIgnored private var aacEncoder: AACEncoder?
-    @ObservationIgnored private var transportClient: StreamTransportClient?
+    @ObservationIgnored nonisolated(unsafe) private var metalRenderer: MetalPreviewRenderer?
+    @ObservationIgnored nonisolated(unsafe) private var hevcEncoder: HEVCEncoder?
+    @ObservationIgnored nonisolated(unsafe) private var aacEncoder: AACEncoder?
+    @ObservationIgnored nonisolated(unsafe) private var transportClient: StreamTransportClient?
     @ObservationIgnored let fallbackServer = FallbackWebStreamServer()
 
     @ObservationIgnored private var streamTimer: Timer?
-    @ObservationIgnored private var fpsCounterLock = OSAllocatedUnfairLock(initialState: (frames: 0, lastTime: CACurrentMediaTime()))
-    @ObservationIgnored private var streamingFlagLock = OSAllocatedUnfairLock(initialState: false)
+    @ObservationIgnored nonisolated private let fpsCounterLock = OSAllocatedUnfairLock(initialState: (frames: 0, lastTime: CACurrentMediaTime()))
+    @ObservationIgnored nonisolated private let streamingFlagLock = OSAllocatedUnfairLock(initialState: false)
     @ObservationIgnored private var thermalObserver: NSObjectProtocol?
 
     override init() {
