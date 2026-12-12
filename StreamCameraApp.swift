@@ -393,11 +393,14 @@ final class MetalPreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     func draw(in view: MTKView) {
+        guard view.drawableSize.width > 0, view.drawableSize.height > 0 else { return }
+
         bufferLock.lock()
         let pixelBuffer = latestPixelBuffer
         bufferLock.unlock()
 
         guard let pixelBuffer,
+              CVPixelBufferGetPlaneCount(pixelBuffer) >= 2,
               let drawable = view.currentDrawable,
               let renderPass = view.currentRenderPassDescriptor,
               let commandBuffer = commandQueue.makeCommandBuffer(),
@@ -454,6 +457,7 @@ final class MetalPreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
 
         commandBuffer.present(drawable)
         commandBuffer.commit()
+        CVMetalTextureCacheFlush(textureCache, 0)
     }
 }
 
@@ -1449,17 +1453,24 @@ final class FrasoStreamEngine: NSObject {
     @ObservationIgnored nonisolated private let fpsCounterLock = OSAllocatedUnfairLock(initialState: (frames: 0, lastTime: CACurrentMediaTime()))
     @ObservationIgnored nonisolated private let streamingFlagLock = OSAllocatedUnfairLock(initialState: false)
     @ObservationIgnored nonisolated(unsafe) private var thermalObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var orientationObserver: NSObjectProtocol?
+    @ObservationIgnored private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+    @ObservationIgnored nonisolated private let rotationAngleLock = OSAllocatedUnfairLock(initialState: CGFloat(90))
 
     override init() {
         super.init()
         setupPipelineCallbacks()
         observeThermalState()
+        observeOrientationChanges()
         requestPermissionsAndStartCapture()
     }
 
     deinit {
         if let thermalObserver {
             NotificationCenter.default.removeObserver(thermalObserver)
+        }
+        if let orientationObserver {
+            NotificationCenter.default.removeObserver(orientationObserver)
         }
     }
 
@@ -1655,10 +1666,49 @@ final class FrasoStreamEngine: NSObject {
         }
     }
 
+    private func observeOrientationChanges() {
+        UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+        orientationObserver = NotificationCenter.default.addObserver(
+            forName: UIDevice.orientationDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.syncVideoRotationToCurrentOrientation()
+            }
+        }
+    }
+
+    func syncVideoRotationToCurrentOrientation() {
+        let angle: CGFloat
+        if let coordinator = rotationCoordinator {
+            angle = coordinator.videoRotationAngleForHorizonLevelCapture
+        } else {
+            let interfaceOrientation = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .first?.effectiveGeometry.interfaceOrientation ?? .portrait
+            angle = switch interfaceOrientation {
+            case .portrait: 90
+            case .landscapeRight: 0
+            case .landscapeLeft: 180
+            case .portraitUpsideDown: 270
+            default: 90
+            }
+        }
+
+        rotationAngleLock.withLock { $0 = angle }
+        sessionQueue.async { [weak self] in
+            guard let self, let connection = self.videoOutput.connection(with: .video) else { return }
+            if connection.isVideoRotationAngleSupported(angle) {
+                connection.videoRotationAngle = angle
+            }
+        }
+    }
+
     private func configureAudioSession() {
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetoothHFP])
+            try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetoothA2DP])
             try session.setPreferredSampleRate(48_000)
             try session.setPreferredIOBufferDuration(0.01)
             try session.setActive(true)
@@ -1674,7 +1724,8 @@ final class FrasoStreamEngine: NSObject {
         sessionQueue.async { [weak self] in
             guard let self else { return }
             self.captureSession.beginConfiguration()
-            self.captureSession.sessionPreset = resolution.preset
+            self.captureSession.automaticallyConfiguresApplicationAudioSession = false
+            self.captureSession.sessionPreset = .inputPriority
 
             // Video input (Back wide-angle optical camera)
             if let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
@@ -1693,7 +1744,7 @@ final class FrasoStreamEngine: NSObject {
                 self.audioInput = micInput
             }
 
-            // Video output (420YpCbCr8BiPlanarVideoRange for zero-copy Metal + VideoToolbox)
+            // Video output (8-bit 420YpCbCr8BiPlanarVideoRange for zero-copy Metal + VideoToolbox)
             self.videoOutput.videoSettings = [
                 kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
             ]
@@ -1730,6 +1781,11 @@ final class FrasoStreamEngine: NSObject {
             if let device = self.videoDevice {
                 self.applyDeviceFormat(device: device, resolution: resolution, fps: fps)
                 self.acquireAndLockFocus(on: device)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.rotationCoordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil)
+                    self.syncVideoRotationToCurrentOrientation()
+                }
             }
 
             if !self.captureSession.isRunning {
@@ -1745,13 +1801,10 @@ final class FrasoStreamEngine: NSObject {
 
         sessionQueue.async { [weak self] in
             guard let self, let device = self.videoDevice else { return }
-            self.captureSession.beginConfiguration()
-            if self.captureSession.canSetSessionPreset(resolution.preset) {
-                self.captureSession.sessionPreset = resolution.preset
-            }
-            self.captureSession.commitConfiguration()
-
             self.applyDeviceFormat(device: device, resolution: resolution, fps: fps)
+            Task { @MainActor [weak self] in
+                self?.syncVideoRotationToCurrentOrientation()
+            }
 
             let dims = resolution.dimensions
             let bitrate = resolution.targetBitrate(fps: fps, thermalState: currentThermal)
@@ -1764,7 +1817,14 @@ final class FrasoStreamEngine: NSObject {
         let targetHeight = resolution.dimensions.height
         let targetFPS = Float64(fps.rawValue)
 
-        let matchingFormat = device.formats.first { format in
+        // Filter strictly to 8-bit 420v / 420f formats compatible with CVMetalTextureCache r8Unorm + rg8Unorm
+        let eightBitFormats = device.formats.filter { format in
+            let subType = CMFormatDescriptionGetMediaSubType(format.formatDescription)
+            return subType == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                || subType == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        }
+
+        let exactMatch = eightBitFormats.first { format in
             let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             let supportsFPS = format.videoSupportedFrameRateRanges.contains {
                 $0.minFrameRate <= targetFPS && $0.maxFrameRate >= targetFPS
@@ -1772,14 +1832,29 @@ final class FrasoStreamEngine: NSObject {
             return dims.width == targetWidth && dims.height == targetHeight && supportsFPS
         }
 
+        let resolutionFallback = exactMatch ?? eightBitFormats.first { format in
+            let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            return dims.width == targetWidth && dims.height == targetHeight
+        }
+
         do {
             try device.lockForConfiguration()
-            if let matchingFormat {
-                device.activeFormat = matchingFormat
+            if let chosen = resolutionFallback {
+                device.activeFormat = chosen
             }
-            let frameDuration = CMTime(value: 1, timescale: CMTimeScale(fps.rawValue))
-            device.activeVideoMinFrameDuration = frameDuration
-            device.activeVideoMaxFrameDuration = frameDuration
+
+            // Only apply frame duration if supported by the activeFormat's frame rate ranges (prevents NSInvalidArgumentException)
+            let supportedRanges = device.activeFormat.videoSupportedFrameRateRanges
+            if let matchingRange = supportedRanges.first(where: { $0.minFrameRate <= targetFPS && $0.maxFrameRate >= targetFPS }) {
+                let clampedFPS = min(max(targetFPS, matchingRange.minFrameRate), matchingRange.maxFrameRate)
+                let frameDuration = CMTime(value: 1, timescale: CMTimeScale(clampedFPS.rounded()))
+                device.activeVideoMinFrameDuration = frameDuration
+                device.activeVideoMaxFrameDuration = frameDuration
+            } else if let bestRange = supportedRanges.max(by: { $0.maxFrameRate < $1.maxFrameRate }) {
+                let frameDuration = bestRange.minFrameDuration
+                device.activeVideoMinFrameDuration = frameDuration
+                device.activeVideoMaxFrameDuration = frameDuration
+            }
 
             // Smooth automatic exposure & white balance (anti-flicker)
             if device.isExposureModeSupported(.continuousAutoExposure) {
@@ -1798,8 +1873,10 @@ final class FrasoStreamEngine: NSObject {
     private func acquireAndLockFocus(on device: AVCaptureDevice) {
         do {
             try device.lockForConfiguration()
-            if device.isFocusModeSupported(.autoFocus) {
+            if device.isFocusPointOfInterestSupported {
                 device.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5)
+            }
+            if device.isFocusModeSupported(.autoFocus) {
                 device.focusMode = .autoFocus
             }
             device.unlockForConfiguration()
@@ -1883,16 +1960,21 @@ extension FrasoStreamEngine: AVCaptureVideoDataOutputSampleBufferDelegate,
         var faces: [TrackedFace] = []
         faces.reserveCapacity(metadataObjects.count)
 
+        let angle = rotationAngleLock.withLock { $0 }
         for obj in metadataObjects {
             guard let face = obj as? AVMetadataFaceObject else { continue }
-            // Transform sensor-space normalized coordinates (origin top-left landscape) into preview coordinates
             let raw = face.bounds
-            let mapped = CGRect(
-                x: 1.0 - raw.origin.y - raw.height,
-                y: raw.origin.x,
-                width: raw.height,
-                height: raw.width
-            )
+            // Map sensor-space normalized coordinates (origin top-left landscapeRight) to current UI orientation
+            let mapped: CGRect = switch Int(angle.rounded()) {
+            case 0: // LandscapeRight
+                raw
+            case 180: // LandscapeLeft
+                CGRect(x: 1.0 - raw.origin.x - raw.width, y: 1.0 - raw.origin.y - raw.height, width: raw.width, height: raw.height)
+            case 270: // PortraitUpsideDown
+                CGRect(x: raw.origin.y, y: 1.0 - raw.origin.x - raw.width, width: raw.height, height: raw.width)
+            default: // 90 Portrait
+                CGRect(x: 1.0 - raw.origin.y - raw.height, y: raw.origin.x, width: raw.height, height: raw.width)
+            }
             faces.append(TrackedFace(
                 id: face.faceID,
                 normalizedRect: mapped,
@@ -1916,43 +1998,50 @@ struct FrasoRootView: View {
     @State private var showFallbackWebView = false
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
+        GeometryReader { geo in
+            let isLandscape = geo.size.width > geo.size.height
 
-            // Edge-to-Edge Zero-Copy Metal Camera Preview
-            MetalCameraPreviewView { renderer in
-                engine.attachMetalRenderer(renderer)
-            }
-            .ignoresSafeArea()
+            ZStack {
+                Color.black.ignoresSafeArea()
 
-            // Preview-only Unlimited Multi-Face Tracking HUD
-            FaceTrackingOverlayView(faces: engine.trackedFaces)
+                // Edge-to-Edge Zero-Copy Metal Camera Preview
+                MetalCameraPreviewView { renderer in
+                    engine.attachMetalRenderer(renderer)
+                }
                 .ignoresSafeArea()
-                .allowsHitTesting(false)
 
-            // Minimalist Floating Liquid Glass Controls
-            VStack {
-                topTelemetryBar
-                Spacer()
-                bottomControlBar
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+                // Preview-only Unlimited Multi-Face Tracking HUD
+                FaceTrackingOverlayView(faces: engine.trackedFaces)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
 
-            // Optional OLED Stealth Power-Save Overlay
-            if engine.isStealthMode {
-                StealthPowerSaveOverlay(
-                    telemetryState: engine.telemetryState,
-                    timerText: engine.formattedTimer
-                ) {
-                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                        engine.isStealthMode = false
+                // Minimalist Floating Liquid Glass Controls (Adaptive Portrait / Landscape, Zero Overlap)
+                VStack(spacing: 0) {
+                    topTelemetryBar(isLandscape: isLandscape)
+                    Spacer(minLength: 8)
+                    bottomControlBar(isLandscape: isLandscape)
+                }
+                .padding(.horizontal, isLandscape ? 20 : 14)
+                .padding(.vertical, isLandscape ? 10 : 12)
+
+                // Optional OLED Stealth Power-Save Overlay
+                if engine.isStealthMode {
+                    StealthPowerSaveOverlay(
+                        telemetryState: engine.telemetryState,
+                        timerText: engine.formattedTimer
+                    ) {
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                            engine.isStealthMode = false
+                        }
                     }
                 }
-            }
 
-            if engine.cameraPermissionDenied {
-                permissionDeniedBanner
+                if engine.cameraPermissionDenied {
+                    permissionDeniedBanner
+                }
+            }
+            .onChange(of: geo.size) { _, _ in
+                engine.syncVideoRotationToCurrentOrientation()
             }
         }
         .sheet(isPresented: $showConnectionSheet) {
@@ -1970,170 +2059,233 @@ struct FrasoRootView: View {
 
     // MARK: Top-Corner 3-State Telemetry Pill & Utility Pills
 
-    private var topTelemetryBar: some View {
-        HStack(spacing: 12) {
-            // 3-State Telemetry Pill (RED / YELLOW / GREEN)
-            GlassEffectContainer(spacing: 10) {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(engine.telemetryState.color)
-                        .frame(width: 10, height: 10)
-                        .shadow(color: engine.telemetryState.color.opacity(0.85), radius: 6)
-
-                    Text(engine.telemetryState.label)
-                        .font(.system(.caption, design: .monospaced, weight: .bold))
-                        .foregroundStyle(.white)
-
-                    if engine.isStreaming {
-                        Divider()
-                            .frame(height: 12)
-                            .overlay(.white.opacity(0.25))
-
-                        Text(engine.formattedTimer)
-                            .font(.system(.caption, design: .monospaced, weight: .semibold))
-                            .monospacedDigit()
-                            .foregroundStyle(.white.opacity(0.92))
-
-                        Text(String(format: "%.1f Mbps", engine.currentBitrateMbps))
-                            .font(.system(.caption2, design: .monospaced, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.75))
-                    }
-
-                    if engine.currentMeasuredFPS > 0 {
-                        Text(String(format: "%.0f FPS", engine.currentMeasuredFPS))
-                            .font(.system(.caption2, design: .monospaced, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.75))
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-                .glassEffect(.regular.interactive(), in: .capsule)
-                .glassEffectID("telemetryPill", in: glassNamespace)
+    @ViewBuilder
+    private func topTelemetryBar(isLandscape: Bool) -> some View {
+        if isLandscape {
+            HStack(spacing: 12) {
+                telemetryStatusPill(compact: false)
+                Spacer()
+                utilityPills
             }
-
-            Spacer()
-
-            // Focus Lock & OLED Stealth Quick Pills
-            GlassEffectContainer(spacing: 8) {
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
-                    Button {
-                        engine.refocusAndLock()
-                    } label: {
-                        Label(engine.isFocusLocked ? "AF LOCK" : "FOCUSING", systemImage: engine.isFocusLocked ? "lock.fill" : "viewfinder")
-                            .font(.system(.caption2, design: .monospaced, weight: .semibold))
-                    }
-                    .buttonStyle(.glass)
-                    .glassEffectID("focusLock", in: glassNamespace)
-
-                    Button {
-                        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                            engine.isStealthMode = true
-                        }
-                    } label: {
-                        Image(systemName: "moon.zzz.fill")
-                            .font(.system(size: 13, weight: .semibold))
-                    }
-                    .buttonStyle(.glass)
-                    .glassEffectID("stealthToggle", in: glassNamespace)
+                    telemetryStatusPill(compact: true)
+                    Spacer()
+                    utilityPills
                 }
+                if engine.isStreaming || engine.currentMeasuredFPS > 0 {
+                    liveMetricsBadge
+                }
+            }
+        }
+    }
+
+    private func telemetryStatusPill(compact: Bool) -> some View {
+        GlassEffectContainer(spacing: 10) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(engine.telemetryState.color)
+                    .frame(width: 10, height: 10)
+                    .shadow(color: engine.telemetryState.color.opacity(0.85), radius: 6)
+
+                Text(engine.telemetryState.label)
+                    .font(.system(.caption, design: .monospaced, weight: .bold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+
+                if engine.isStreaming {
+                    Divider()
+                        .frame(height: 12)
+                        .overlay(.white.opacity(0.25))
+
+                    Text(engine.formattedTimer)
+                        .font(.system(.caption, design: .monospaced, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(.white.opacity(0.92))
+                        .lineLimit(1)
+                }
+
+                if !compact && engine.isStreaming {
+                    Text(String(format: "%.1f Mbps", engine.currentBitrateMbps))
+                        .font(.system(.caption2, design: .monospaced, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .lineLimit(1)
+                }
+
+                if !compact && engine.currentMeasuredFPS > 0 {
+                    Text(String(format: "%.0f FPS", engine.currentMeasuredFPS))
+                        .font(.system(.caption2, design: .monospaced, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .glassEffect(.regular.interactive(), in: .capsule)
+            .glassEffectID("telemetryPill", in: glassNamespace)
+        }
+    }
+
+    private var liveMetricsBadge: some View {
+        HStack(spacing: 8) {
+            if engine.isStreaming {
+                Text(String(format: "%.1f Mbps", engine.currentBitrateMbps))
+            }
+            if engine.currentMeasuredFPS > 0 {
+                Text(String(format: "%.0f FPS", engine.currentMeasuredFPS))
+            }
+        }
+        .font(.system(.caption2, design: .monospaced, weight: .semibold))
+        .foregroundStyle(.white.opacity(0.85))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .glassEffect(.clear, in: .capsule)
+    }
+
+    private var utilityPills: some View {
+        GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    engine.refocusAndLock()
+                } label: {
+                    Label(engine.isFocusLocked ? "AF LOCK" : "FOCUS", systemImage: engine.isFocusLocked ? "lock.fill" : "viewfinder")
+                        .font(.system(.caption2, design: .monospaced, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .buttonStyle(.glass)
+                .glassEffectID("focusLock", in: glassNamespace)
+
+                Button {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                        engine.isStealthMode = true
+                    }
+                } label: {
+                    Image(systemName: "moon.zzz.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                .buttonStyle(.glass)
+                .glassEffectID("stealthToggle", in: glassNamespace)
             }
         }
     }
 
     // MARK: Bottom Morphing GlassEffectContainer Controls
 
-    private var bottomControlBar: some View {
-        VStack(spacing: 12) {
-            GlassEffectContainer(spacing: 12) {
+    @ViewBuilder
+    private func bottomControlBar(isLandscape: Bool) -> some View {
+        GlassEffectContainer(spacing: 10) {
+            if isLandscape {
                 HStack(spacing: 10) {
-                    // 1. Resolution Selector (4K | 1080p)
-                    HStack(spacing: 4) {
-                        ForEach(StreamResolution.allCases) { res in
-                            Button {
-                                withAnimation(.spring(response: 0.32, dampingFraction: 0.78)) {
-                                    engine.setResolution(res)
-                                }
-                            } label: {
-                                Text(res.rawValue)
-                                    .font(.system(.caption, design: .rounded, weight: .bold))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                            }
-                            .buttonStyle(.plain)
-                            .background {
-                                if engine.selectedResolution == res {
-                                    Capsule()
-                                        .fill(.white.opacity(0.22))
-                                        .glassEffect(.clear, in: .capsule)
-                                        .glassEffectID("activeResolution", in: glassNamespace)
-                                }
-                            }
-                        }
-                    }
-                    .padding(4)
-                    .glassEffect(.regular.interactive(), in: .capsule)
-
-                    // 2. Frame Rate Selector (60 FPS | 30 FPS)
-                    HStack(spacing: 4) {
-                        ForEach(StreamFrameRate.allCases) { fps in
-                            Button {
-                                withAnimation(.spring(response: 0.32, dampingFraction: 0.78)) {
-                                    engine.setFrameRate(fps)
-                                }
-                            } label: {
-                                Text("\(fps.rawValue)")
-                                    .font(.system(.caption, design: .rounded, weight: .bold))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                            }
-                            .buttonStyle(.plain)
-                            .background {
-                                if engine.selectedFrameRate == fps {
-                                    Capsule()
-                                        .fill(.white.opacity(0.22))
-                                        .glassEffect(.clear, in: .capsule)
-                                        .glassEffectID("activeFPS", in: glassNamespace)
-                                }
-                            }
-                        }
-                    }
-                    .padding(4)
-                    .glassEffect(.regular.interactive(), in: .capsule)
-
+                    resolutionSelectorPill
+                    frameRateSelectorPill
                     Spacer()
-
-                    // 3. Connection URL & Auto-Test Sheet Button
-                    Button {
-                        showConnectionSheet = true
-                    } label: {
-                        Image(systemName: "network")
-                            .font(.system(size: 15, weight: .semibold))
-                            .frame(width: 38, height: 38)
+                    networkSettingsButton
+                    streamActionButton
+                }
+            } else {
+                VStack(spacing: 10) {
+                    HStack(spacing: 10) {
+                        resolutionSelectorPill
+                        Spacer()
+                        frameRateSelectorPill
                     }
-                    .buttonStyle(.glass)
-                    .glassEffectID("networkConfig", in: glassNamespace)
-
-                    // 4. Primary Stream / Connect Button
-                    Button {
-                        withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
-                            engine.toggleStreaming()
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: engine.isStreaming ? "stop.fill" : "dot.radiowaves.left.and.right")
-                                .font(.system(size: 13, weight: .bold))
-                            Text(engine.isStreaming ? "STOP" : "STREAM")
-                                .font(.system(.subheadline, design: .rounded, weight: .bold))
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
+                    HStack(spacing: 10) {
+                        networkSettingsButton
+                        Spacer()
+                        streamActionButton
                     }
-                    .buttonStyle(.glassProminent)
-                    .tint(engine.isStreaming ? Color(red: 1.0, green: 0.231, blue: 0.188) : Color(red: 0.204, green: 0.780, blue: 0.349))
-                    .glassEffectID("streamButton", in: glassNamespace)
                 }
             }
         }
+    }
+
+    private var resolutionSelectorPill: some View {
+        HStack(spacing: 4) {
+            ForEach(StreamResolution.allCases) { res in
+                Button {
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.78)) {
+                        engine.setResolution(res)
+                    }
+                } label: {
+                    Text(res.rawValue)
+                        .font(.system(.caption, design: .rounded, weight: .bold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.plain)
+                .background {
+                    if engine.selectedResolution == res {
+                        Capsule()
+                            .fill(.white.opacity(0.22))
+                            .glassEffect(.clear, in: .capsule)
+                            .glassEffectID("activeResolution", in: glassNamespace)
+                    }
+                }
+            }
+        }
+        .padding(4)
+        .glassEffect(.regular.interactive(), in: .capsule)
+    }
+
+    private var frameRateSelectorPill: some View {
+        HStack(spacing: 4) {
+            ForEach(StreamFrameRate.allCases) { fps in
+                Button {
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.78)) {
+                        engine.setFrameRate(fps)
+                    }
+                } label: {
+                    Text("\(fps.rawValue)")
+                        .font(.system(.caption, design: .rounded, weight: .bold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.plain)
+                .background {
+                    if engine.selectedFrameRate == fps {
+                        Capsule()
+                            .fill(.white.opacity(0.22))
+                            .glassEffect(.clear, in: .capsule)
+                            .glassEffectID("activeFPS", in: glassNamespace)
+                    }
+                }
+            }
+        }
+        .padding(4)
+        .glassEffect(.regular.interactive(), in: .capsule)
+    }
+
+    private var networkSettingsButton: some View {
+        Button {
+            showConnectionSheet = true
+        } label: {
+            Image(systemName: "network")
+                .font(.system(size: 15, weight: .semibold))
+                .frame(width: 38, height: 38)
+        }
+        .buttonStyle(.glass)
+        .glassEffectID("networkConfig", in: glassNamespace)
+    }
+
+    private var streamActionButton: some View {
+        Button {
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                engine.toggleStreaming()
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: engine.isStreaming ? "stop.fill" : "dot.radiowaves.left.and.right")
+                    .font(.system(size: 13, weight: .bold))
+                Text(engine.isStreaming ? "STOP" : "STREAM")
+                    .font(.system(.subheadline, design: .rounded, weight: .bold))
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+        }
+        .buttonStyle(.glassProminent)
+        .tint(engine.isStreaming ? Color(red: 1.0, green: 0.231, blue: 0.188) : Color(red: 0.204, green: 0.780, blue: 0.349))
+        .glassEffectID("streamButton", in: glassNamespace)
     }
 
     private var permissionDeniedBanner: some View {
